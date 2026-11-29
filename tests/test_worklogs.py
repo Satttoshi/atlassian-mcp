@@ -589,6 +589,31 @@ async def test_check_report_shows_auth_status_without_writing() -> None:
     assert fake.writes == []
 
 
+async def test_empty_marker_books_untagged_and_disables_updates() -> None:
+    fake = FakeTempo([TOOL_LOG])
+    tempo, jira = clients(fake, marker="")
+    text = await worklogs.log_week_work_impl(
+        tempo, jira, [entry(issue_key="AC-2")], confirm=True
+    )
+    assert fake.writes[0][2]["description"] == "Review"
+    assert "(worklog 2)" in text and "manual" not in text
+    with pytest.raises(WorklogGuardError, match="TEMPO_WORKLOG_MARKER is empty"):
+        await worklogs.update_week_worklog_impl(tempo, jira, "2", hours=2)
+    assert len(fake.writes) == 1
+    mcp: FastMCP = FastMCP(name="t")
+    worklogs.register(mcp, tempo, lambda: jira)
+    names = {tool.name for tool in await mcp.list_tools()}
+    assert names == {"get_week_worklogs", "log_week_work"}
+    assert "can't be deleted or changed" in (mcp.instructions or "")
+
+
+def test_marker_unset_is_default_and_empty_is_none() -> None:
+    default = parse_tempo(ENV, (SITE,))
+    empty = parse_tempo(ENV | {"TEMPO_WORKLOG_MARKER": " "}, (SITE,))
+    assert default is not None and default.marker == "[cc]"
+    assert empty is not None and empty.marker == ""
+
+
 # -- the client's own guard -----------------------------------------------------------
 
 

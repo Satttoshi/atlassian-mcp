@@ -382,6 +382,11 @@ class TempoClient:
         self.assert_writable(stored.day)
         if stored.author != account_id:
             raise WorklogGuardError(f"Worklog {worklog_id} is not your own.")
+        if not self.settings.marker:
+            raise WorklogGuardError(
+                "Worklogs can't be changed: TEMPO_WORKLOG_MARKER is empty, so "
+                "tool-created worklogs can't be told apart from manual ones."
+            )
         if self.settings.marker not in stored.description:
             raise WorklogGuardError(
                 f"Worklog {worklog_id} was not created by this tool (no "
@@ -415,7 +420,7 @@ class TempoClient:
     def marked(self, description: str) -> str:
         marker = self.settings.marker
         text = description.strip()
-        return text if marker in text else f"{text} {marker}"
+        return text if not marker or marker in text else f"{text} {marker}"
 
     def _check_allowed(
         self, method: str, path: str, json_body: dict[str, Any] | None
@@ -538,10 +543,13 @@ def render_week(state: WeekState, settings: TempoSettings) -> str:
         lines += ["", f"## {_day_label(day)}: {fmt_hours(total)}{gap}", ""]
         for log in logs:
             key = state.keys.get(log.issue_id, f"issue {log.issue_id}")
-            origin = "tool-created" if settings.marker in log.description else "manual"
+            origin = ""
+            if settings.marker:
+                tagged = settings.marker in log.description
+                origin = ", tool-created" if tagged else ", manual"
             lines.append(
                 f"- {key}: {fmt_hours(log.seconds)}, {log.description or '(no text)'} "
-                f"(worklog {log.id}, {origin})"
+                f"(worklog {log.id}{origin})"
             )
         if not logs:
             lines.append("*(nothing logged)*")
@@ -790,7 +798,6 @@ def register(mcp: FastMCP, tempo: TempoClient, jira: Callable[[], JiraClient]) -
         except errors as exc:
             raise fail(exc) from exc
 
-    @mcp.tool
     async def update_week_worklog(
         worklog_id: str | int,
         hours: float | None = None,
@@ -817,6 +824,10 @@ def register(mcp: FastMCP, tempo: TempoClient, jira: Callable[[], JiraClient]) -
         except errors as exc:
             raise fail(exc) from exc
 
+    # Without a marker nothing identifies a worklog as tool-created.
+    if settings.marker:
+        mcp.tool(update_week_worklog)
+
     window = (
         "the current week only (Monday up to today"
         if not settings.writable_past_weeks
@@ -832,7 +843,12 @@ def register(mcp: FastMCP, tempo: TempoClient, jira: Callable[[], JiraClient]) -
         "looks bookable. They read and book the user's own time, for "
         f"{window}, {settings.timezone}) and projects {projects}. Other dates "
         "and future days are refused by the server, so don't try them. "
-        "Worklogs can't be deleted, and only tool-created ones can be changed. "
-        "Always run log_week_work as a dry run first, show the plan, and pass "
+        "Worklogs can't be deleted"
+        + (
+            ", and only tool-created ones can be changed. "
+            if settings.marker
+            else " or changed. "
+        )
+        + "Always run log_week_work as a dry run first, show the plan, and pass "
         "confirm=true only after the user agreed."
     )

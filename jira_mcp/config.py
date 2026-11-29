@@ -80,7 +80,8 @@ class TempoSettings:
     timezone: str = "Europe/Berlin"
     daily_cap_hours: float = 8.0
     daily_target_hours: float = 8.0
-    # Appended to the description of every worklog the tools create.
+    # Appended to the description of every worklog the tools create; empty for
+    # none, which disables updates.
     marker: str = "[cc]"
     # Work attributes (e.g. an account) set on every created worklog.
     attributes: tuple[tuple[str, str], ...] = ()
@@ -225,7 +226,9 @@ def parse_tempo(
         raise ConfigError(
             f"TEMPO_DAILY_CAP_HOURS may be at most {TEMPO_MAX_DAILY_CAP_HOURS:g}."
         )
-    marker = optional("TEMPO_WORKLOG_MARKER") or "[cc]"
+    # Set but empty means no marker; then tool-created worklogs can't be told
+    # apart from manual ones and the update tool is not offered.
+    marker = env.get("TEMPO_WORKLOG_MARKER", "[cc]").strip()
     raw_weeks = optional("TEMPO_WRITABLE_PAST_WEEKS") or "0"
     if not raw_weeks.isdigit() or int(raw_weeks) > TEMPO_MAX_PAST_WEEKS:
         raise ConfigError(

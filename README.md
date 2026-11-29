@@ -129,7 +129,7 @@ With the feature off, the server is exactly what it was: no Tempo tool is regist
    ```
 
    The Tempo section of the output says whether the token was accepted and shows your worklogs and the approval state. It only reads.
-4. **Set work attributes, if your workspace has them.** If the "log time" dialog in Tempo asks for more than ticket, date, duration and description (an account, a type of work, ...), those are work attributes. The same `--check` output lists them with their internal keys and allowed values, and prints the sets on your existing worklogs as a line to copy, e.g. `TEMPO_WORK_ATTRIBUTES=_activity_=WORKING`.
+4. **Set work attributes, if your workspace has them.** If the "log time" dialog in Tempo asks for more than ticket, date, duration and description (an account, a type of work, ...), those are work attributes. The same `--check` output lists them with their internal keys and allowed values, and prints the sets on your existing worklogs as a line to copy, e.g. `TEMPO_WORK_ATTRIBUTES=_competence_=DEV-Web,_activity_=WORKING` (Competence "Development - Web", Activity "Working").
 5. **Restart the MCP server** (start a new Claude Code session).
 
 Optional variables:
@@ -138,7 +138,7 @@ Optional variables:
 - `TEMPO_TIMEZONE`: the timezone that defines "this week" and "today". Default `Europe/Berlin`.
 - `TEMPO_DAILY_CAP_HOURS`: most hours per day, existing plus new. Default 8, at most 10.
 - `TEMPO_DAILY_TARGET_HOURS`: the hours a working day should reach, for the "missing" figure. Default 8.
-- `TEMPO_WORKLOG_MARKER`: text appended to the description of every worklog the tools create, visible in Tempo. Default `[cc]`. It is how the server tells its own worklogs from the ones you typed.
+- `TEMPO_WORKLOG_MARKER`: text appended to the description of every worklog the tools create, visible in Tempo. Default `[cc]`. It is how the server tells its own worklogs from the ones you typed. Set it to empty (`TEMPO_WORKLOG_MARKER=`) for no tag; then nothing identifies a tool-created worklog, so `update_week_worklog` is not offered and corrections are made in Tempo by hand.
 - `TEMPO_WRITABLE_PAST_WEEKS`: whole weeks before the current one that stay readable and writable. Default 0 (current week only), at most 4.
 - `TEMPO_WORK_ATTRIBUTES`: work attributes set on every created worklog, as `key=value,key=value` (see step 4). The same values go on every worklog.
 
