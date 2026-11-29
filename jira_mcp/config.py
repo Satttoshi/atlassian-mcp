@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -29,6 +31,23 @@ JIRA_TOKEN_ENV = "JIRA_API_TOKEN"
 CONFLUENCE_TOKEN_ENV = "CONFLUENCE_API_TOKEN"
 JIRA_WRITE_TOKEN_ENV = "JIRA_WRITE_API_TOKEN"
 TOKEN_KEYS = (SHARED_TOKEN_ENV, JIRA_TOKEN_ENV, CONFLUENCE_TOKEN_ENV)
+
+TEMPO_KEYS = (
+    "TEMPO_WORKLOG_ENABLED",
+    "TEMPO_API_TOKEN",
+    "TEMPO_JIRA_SITE",
+    "TEMPO_WORKLOG_PROJECTS",
+    "TEMPO_TIMEZONE",
+    "TEMPO_DAILY_CAP_HOURS",
+    "TEMPO_DAILY_TARGET_HOURS",
+    "TEMPO_WORKLOG_MARKER",
+    "TEMPO_WORK_ATTRIBUTES",
+    "TEMPO_WRITABLE_PAST_WEEKS",
+)
+# Hard ceiling for TEMPO_DAILY_CAP_HOURS; not configurable.
+TEMPO_MAX_DAILY_CAP_HOURS = 10.0
+# Hard ceiling for TEMPO_WRITABLE_PAST_WEEKS; not configurable.
+TEMPO_MAX_PAST_WEEKS = 4
 
 
 class ConfigError(Exception):
@@ -52,6 +71,23 @@ class Token(NamedTuple):
     source: str
 
 
+@dataclass(frozen=True)
+class TempoSettings:
+    api_token: str
+    # The Jira site Tempo is installed on.
+    site: Site
+    projects: frozenset[str]
+    timezone: str = "Europe/Berlin"
+    daily_cap_hours: float = 8.0
+    daily_target_hours: float = 8.0
+    # Appended to the description of every worklog the tools create.
+    marker: str = "[cc]"
+    # Work attributes (e.g. an account) set on every created worklog.
+    attributes: tuple[tuple[str, str], ...] = ()
+    # Whole weeks before the current one that stay writable; 0 = current week only.
+    writable_past_weeks: int = 0
+
+
 # frozen=True makes instances immutable — settings should never change after load.
 @dataclass(frozen=True)
 class Settings:
@@ -69,6 +105,8 @@ class Settings:
     # optional; without one the Jira token is used (it needs write scope then).
     jira_write_api_token: str | None = None
     jira_write_projects: frozenset[str] = frozenset()
+    # Tempo worklog tools are opt-in: None unless TEMPO_WORKLOG_ENABLED=1.
+    tempo: TempoSettings | None = None
 
     @property
     def default_site(self) -> Site:
@@ -109,6 +147,105 @@ class Settings:
 
 def _parse_projects(raw: str) -> frozenset[str]:
     return frozenset(p.strip().upper() for p in raw.split(",") if p.strip())
+
+
+def _parse_hours(key: str, raw: str | None, default: float) -> float:
+    if raw is None:
+        return default
+    try:
+        hours = float(raw.replace(",", "."))
+    except ValueError:
+        raise ConfigError(f"{key} must be a number of hours, got '{raw}'.") from None
+    if hours <= 0:
+        raise ConfigError(f"{key} must be greater than 0.")
+    return hours
+
+
+def _parse_attributes(raw: str) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    for part in raw.split(","):
+        if not part.strip():
+            continue
+        key, sep, value = part.partition("=")
+        if not sep or not key.strip() or not value.strip():
+            raise ConfigError(
+                f"TEMPO_WORK_ATTRIBUTES entry '{part.strip()}' is not key=value."
+            )
+        pairs.append((key.strip(), value.strip()))
+    return tuple(pairs)
+
+
+def _match_site(sites: tuple[Site, ...], ref: str) -> Site | None:
+    """A site by name, hostname or URL."""
+    wanted = ref.strip().lower().rstrip("/")
+    host = urlsplit(wanted if "://" in wanted else f"https://{wanted}").hostname
+    for site in sites:
+        if wanted == site.name or host == site.host:
+            return site
+    return None
+
+
+def parse_tempo(
+    env: Mapping[str, str], sites: tuple[Site, ...]
+) -> TempoSettings | None:
+    """The Tempo worklog settings; None unless TEMPO_WORKLOG_ENABLED=1."""
+
+    def optional(key: str) -> str | None:
+        return env.get(key, "").strip() or None
+
+    if optional("TEMPO_WORKLOG_ENABLED") != "1":
+        return None
+    token = optional("TEMPO_API_TOKEN")
+    projects = _parse_projects(optional("TEMPO_WORKLOG_PROJECTS") or "")
+    if not token or not projects:
+        raise ConfigError(
+            "TEMPO_WORKLOG_ENABLED=1 needs TEMPO_API_TOKEN (a token created in "
+            "Tempo itself; an Atlassian API token does not work there) and "
+            "TEMPO_WORKLOG_PROJECTS (the project keys time may be booked on)."
+        )
+    site_ref = optional("TEMPO_JIRA_SITE")
+    site = sites[0]
+    if site_ref:
+        match = _match_site(sites, site_ref)
+        if match is None:
+            raise ConfigError(
+                f"TEMPO_JIRA_SITE '{site_ref}' is not one of the sites in "
+                "ATLASSIAN_SITE_URL."
+            )
+        site = match
+    timezone = optional("TEMPO_TIMEZONE") or "Europe/Berlin"
+    try:
+        ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ConfigError(
+            f"TEMPO_TIMEZONE '{timezone}' is not a known timezone."
+        ) from None
+    cap = _parse_hours("TEMPO_DAILY_CAP_HOURS", optional("TEMPO_DAILY_CAP_HOURS"), 8.0)
+    if cap > TEMPO_MAX_DAILY_CAP_HOURS:
+        raise ConfigError(
+            f"TEMPO_DAILY_CAP_HOURS may be at most {TEMPO_MAX_DAILY_CAP_HOURS:g}."
+        )
+    marker = optional("TEMPO_WORKLOG_MARKER") or "[cc]"
+    raw_weeks = optional("TEMPO_WRITABLE_PAST_WEEKS") or "0"
+    if not raw_weeks.isdigit() or int(raw_weeks) > TEMPO_MAX_PAST_WEEKS:
+        raise ConfigError(
+            "TEMPO_WRITABLE_PAST_WEEKS must be a whole number from 0 to "
+            f"{TEMPO_MAX_PAST_WEEKS}, got '{raw_weeks}'."
+        )
+    past_weeks = int(raw_weeks)
+    return TempoSettings(
+        api_token=token,
+        site=site,
+        projects=projects,
+        timezone=timezone,
+        daily_cap_hours=cap,
+        daily_target_hours=_parse_hours(
+            "TEMPO_DAILY_TARGET_HOURS", optional("TEMPO_DAILY_TARGET_HOURS"), 8.0
+        ),
+        marker=marker,
+        attributes=_parse_attributes(optional("TEMPO_WORK_ATTRIBUTES") or ""),
+        writable_past_weeks=past_weeks,
+    )
 
 
 def _normalize_site_url(raw: str) -> str:
@@ -194,16 +331,15 @@ def load_settings() -> Settings:
         confluence_api_token=tokens[CONFLUENCE_TOKEN_ENV],
         jira_write_api_token=optional(JIRA_WRITE_TOKEN_ENV),
         jira_write_projects=_parse_projects(optional("JIRA_WRITE_PROJECTS") or ""),
+        tempo=parse_tempo(os.environ, sites),
     )
 
 
 def find_site(settings: Settings, ref: str) -> Site:
     """Match an explicit site reference: a site name, hostname or URL."""
-    wanted = ref.strip().lower().rstrip("/")
-    host = urlsplit(wanted if "://" in wanted else f"https://{wanted}").hostname
-    for site in settings.sites:
-        if wanted == site.name or host == site.host:
-            return site
+    site = _match_site(settings.sites, ref)
+    if site is not None:
+        return site
     raise ValueError(
         f"Unknown site '{ref}'. Configured sites: {describe_sites(settings)}."
     )

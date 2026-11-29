@@ -17,7 +17,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Image
 
-from . import activity, confluence, versions, writes
+from . import activity, confluence, versions, worklogs, writes
 from .attachments import AttachmentMeta, read_attachment
 from .client import (
     AtlassianClient,
@@ -848,6 +848,16 @@ async def whoami() -> str:
 # -- --check mode ----------------------------------------------------------------
 
 
+async def _tempo_report(settings: Settings) -> str:
+    if settings.tempo is None:
+        return "## Tempo\n\nNot enabled (TEMPO_WORKLOG_ENABLED is not 1)."
+    tempo = worklogs.TempoClient(settings.tempo)
+    try:
+        return await worklogs.check_report(tempo, _get_client(settings.tempo.site))
+    finally:
+        await tempo.aclose()
+
+
 async def _run_check(issue_key: str | None, page: str | None, site: str | None) -> int:
     """Diagnostic mode for terminals and the PyCharm debugger.
 
@@ -864,6 +874,7 @@ async def _run_check(issue_key: str | None, page: str | None, site: str | None) 
 
     try:
         print(f"\n{await _whoami_all_sites()}")
+        print(f"\n{await _tempo_report(settings)}")
         if issue_key:
             jira = _get_client(await _resolve_issue_site(site, issue_key))
             print(f"\n--- {issue_key} ({jira.site.name}) ---\n")
@@ -927,6 +938,7 @@ def main() -> None:
         sys.exit(asyncio.run(_run_check(args.check or None, args.page, args.site)))
 
     _register_writes()
+    _register_worklogs()
     mcp.run()  # stdio transport is FastMCP's default
 
 
@@ -966,6 +978,22 @@ def _register_writes() -> None:
     logger.info(
         "Jira writes enabled for projects: %s",
         ", ".join(sorted(settings.jira_write_projects)),
+    )
+
+
+def _register_worklogs() -> None:
+    try:
+        tempo = load_settings().tempo
+    except ConfigError as exc:
+        logger.warning("Tempo worklog tools not registered: %s", exc)
+        return
+    if tempo is None:
+        return
+    worklogs.register(mcp, worklogs.TempoClient(tempo), lambda: _get_client(tempo.site))
+    logger.info(
+        "Tempo worklog tools enabled (site %s, projects %s, current week only)",
+        tempo.site.name,
+        ", ".join(sorted(tempo.projects)),
     )
 
 

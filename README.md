@@ -1,4 +1,4 @@
-# Jira & Confluence MCP Server (read-only, optional Jira writes)
+# Jira & Confluence MCP Server (read-only, optional Jira writes and Tempo worklogs)
 
 A local [MCP](https://modelcontextprotocol.io) server that lets Claude Code pull Jira
 ticket context (issue details, comment threads, the reference graph around a ticket,
@@ -8,9 +8,12 @@ Image attachments from either product (the screenshot on a UI bug ticket, a diag
 in a spec page) can be fetched for Claude to analyze visually, and text attachments
 (logs, stack traces, JSON/HAR, CSV, source code, ...) come back as plain text.
 
+Two opt-in extras are off unless you configure them: [Jira writes](#optional-jira-writes)
+and [booking your own time to Tempo](#optional-tempo-worklogs-current-week-only-by-default).
+
 ## What it deliberately cannot do
 
-By default this server is **strictly read-only** (Jira writes are an opt-in, see "Optional: Jira writes"; Confluence is always read-only). It exposes no tool that creates, updates,
+By default this server is **strictly read-only** (Jira writes and Tempo worklogs are opt-ins, see "Optional: Jira writes" and "Optional: Tempo worklogs"; Confluence is always read-only). It exposes no tool that creates, updates,
 transitions, deletes, or comments on anything. Enforcement is layered:
 
 1. **In code:** every HTTP request (Jira and Confluence) funnels through a single
@@ -103,6 +106,79 @@ Guard rails, all in `JiraWriteClient` (`client.py`):
 2. Every write is checked against `JIRA_WRITE_PROJECTS`, including the project in a create and both issues of a link. Version writes carry only numeric IDs, so they are allowed just for projects and versions the client looked up itself, and only with the fields listed in `VERSION_CREATE_FIELDS` and `VERSION_UPDATE_FIELDS`.
 3. The read client (`JiraClient`) is unchanged and still blocks every write. Confluence stays read-only.
 4. Claude Code asks before each tool call unless you allow the tool in your permissions.
+
+## Optional: Tempo worklogs (current week only by default)
+
+Off by default. Three tools read and book your own work time in Tempo (Cloud, REST API v4): you give Claude a list of day, ticket, hours and description, it shows you the plan, and books it after you agree. The tools can't delete anything, can't touch other people's time, and by default can't touch any week but the current one.
+
+With the feature off, the server is exactly what it was: no Tempo tool is registered and no Tempo request is ever sent. With it on, there is still no cost while you only use the Jira and Confluence tools: nothing contacts Tempo at startup or during other tool calls. The only addition is three more tool descriptions and one paragraph of server instructions in the session.
+
+### Turn it on
+
+1. **Create a Tempo token.** In Jira, open Tempo, then Settings > Data Access > API Integration > New Token. This is a separate token: your Atlassian API token does not work for Tempo, which is its own service. With custom access, tick only:
+   - Worklogs: view and manage (read the week, create and update worklogs)
+   - Approvals: view (see whether the timesheet is submitted or approved)
+2. **Set the required variables** in `.env`:
+   - `TEMPO_WORKLOG_ENABLED=1`: registers the tools. Remove it or set `0` to switch the feature off without deleting the token.
+   - `TEMPO_API_TOKEN`: the token from step 1.
+   - `TEMPO_WORKLOG_PROJECTS`: comma-separated Jira project keys time may be booked on, e.g. `AC,OPS`. An entry for any other project rejects the batch.
+3. **Test it without writing anything:**
+
+   ```bash
+   .venv/bin/python -m jira_mcp --check
+   ```
+
+   The Tempo section of the output says whether the token was accepted and shows your worklogs and the approval state. It only reads.
+4. **Set work attributes, if your workspace has them.** If the "log time" dialog in Tempo asks for more than ticket, date, duration and description (an account, a type of work, ...), those are work attributes. The same `--check` output lists them with their internal keys and allowed values, and prints the sets on your existing worklogs as a line to copy, e.g. `TEMPO_WORK_ATTRIBUTES=_activity_=WORKING`.
+5. **Restart the MCP server** (start a new Claude Code session).
+
+Optional variables:
+
+- `TEMPO_JIRA_SITE`: the site Tempo is installed on, as its URL (like in `ATLASSIAN_SITE_URL`) or its site name. Default: the first site in `ATLASSIAN_SITE_URL`. Time is booked on tickets of this site.
+- `TEMPO_TIMEZONE`: the timezone that defines "this week" and "today". Default `Europe/Berlin`.
+- `TEMPO_DAILY_CAP_HOURS`: most hours per day, existing plus new. Default 8, at most 10.
+- `TEMPO_DAILY_TARGET_HOURS`: the hours a working day should reach, for the "missing" figure. Default 8.
+- `TEMPO_WORKLOG_MARKER`: text appended to the description of every worklog the tools create, visible in Tempo. Default `[cc]`. It is how the server tells its own worklogs from the ones you typed.
+- `TEMPO_WRITABLE_PAST_WEEKS`: whole weeks before the current one that stay readable and writable. Default 0 (current week only), at most 4.
+- `TEMPO_WORK_ATTRIBUTES`: work attributes set on every created worklog, as `key=value,key=value` (see step 4). The same values go on every worklog.
+
+### Tools
+
+| Tool | What it does |
+| --- | --- |
+| `get_week_worklogs()` | Your worklogs of the current week: per day and ticket with worklog ID, marked tool-created or manual; daily totals, hours missing to the target, approval state of the timesheet |
+| `log_week_work(entries, confirm)` | Takes `[{date, issue_key, hours, description}]`. Without `confirm` it is a dry run that returns the plan; with `confirm=true` it writes, reads the week back and returns the new totals |
+| `update_week_worklog(worklog_id, hours, description)` | Changes hours and/or text of one worklog the tools created. It writes directly, there is no dry run |
+
+A typical session: enter your meetings in Tempo by hand as usual, then ask Claude to book the rest of the week. It reads the week, proposes entries for the missing hours, runs the dry run, and books after you confirm. The tools are not tied to any workflow: where the entries come from (your notes, commits, a status summary) is up to you and the model.
+
+### Guard rails
+
+All in `worklogs.py`. No tool parameter can loosen them; the only setting that widens the dates is `TEMPO_WRITABLE_PAST_WEEKS`, read once at server start:
+
+1. **Current week only.** The week is Monday to Sunday in `TEMPO_TIMEZONE`, taken from the server clock at each call; no tool takes "today" or a week. Writes are allowed from Monday up to today, so past weeks and future days are refused. On Monday morning last week is locked, unless `TEMPO_WRITABLE_PAST_WEEKS` keeps it open (1 to 4 weeks back; future days stay refused either way).
+2. The check runs twice: on the whole batch before anything is written (one bad entry rejects the batch), and again in `TempoClient` right before each request is sent.
+3. Only your own worklogs: the author is the account of the Jira token, never a parameter. Reads return the same window as writes, nothing older.
+4. Nothing can be deleted. `TempoClient` can only send `POST /worklogs` and `PUT /worklogs/{id}`.
+5. An update needs the stored worklog to be yours, within the writable days and carrying the marker, so worklogs typed by hand can't be changed. Date and ticket of a worklog never change.
+6. No duplicates: a ticket that already has a worklog on that day is skipped and reported. Existing worklogs are never changed by `log_week_work`.
+7. Quarter-hour steps, at least 0.25 h, a description on every entry, a project from `TEMPO_WORKLOG_PROJECTS`, and the daily cap.
+8. Days in a timesheet period that Tempo reports as submitted or approved are refused. Periods follow your Tempo setup (often a month), so an approved month blocks only its own days. If the token lacks the Approvals scope, the state shows as "unknown" and Tempo itself rejects such writes.
+9. Claude Code asks before each tool call unless you allow the tool in your permissions.
+
+### Only when asked
+
+The server instructions and each tool description tell the model to use the Tempo tools only when you explicitly ask about your Tempo time or ask to book it, and never to offer time booking while working on something else. That is guidance to the model, not a technical lock. The lock is Claude Code's permission prompt: as long as the two write tools are not in your allow list, nothing is booked without you approving that call. To make the prompt permanent even in permissive modes, add them to the `ask` list in `~/.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "ask": ["mcp__jira__log_week_work", "mcp__jira__update_week_worklog"]
+  }
+}
+```
+
+(`jira` is the name the server was added under in Claude Code; adjust it if yours differs.)
 
 ## Setup
 
