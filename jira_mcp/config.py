@@ -17,7 +17,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +108,9 @@ class Settings:
     jira_write_projects: frozenset[str] = frozenset()
     # Tempo worklog tools are opt-in: None unless TEMPO_WORKLOG_ENABLED=1.
     tempo: TempoSettings | None = None
+    # Why the Tempo tools are off despite TEMPO_WORKLOG_ENABLED=1; a broken
+    # Tempo setup must not take the Jira and Confluence tools down with it.
+    tempo_error: str | None = None
 
     @property
     def default_site(self) -> Site:
@@ -284,8 +287,10 @@ def parse_sites(raw: str) -> tuple[Site, ...]:
 
 def load_settings() -> Settings:
     env_file_found = ENV_FILE.is_file()
-    # override=False: real environment variables take precedence over the file.
-    load_dotenv(ENV_FILE, override=False)
+    # Read fresh on every load and never copied into os.environ: copied values
+    # would shadow later edits of the file. Real environment variables win.
+    file_values = dotenv_values(ENV_FILE) if env_file_found else {}
+    env = {k: v for k, v in file_values.items() if v is not None} | dict(os.environ)
     where = (
         f"Set them in the environment or in {ENV_FILE} "
         f"(.env file {'found' if env_file_found else 'NOT found'} there; "
@@ -293,7 +298,7 @@ def load_settings() -> Settings:
     )
 
     def optional(key: str) -> str | None:
-        return os.environ.get(key, "").strip() or None
+        return env.get(key, "").strip() or None
 
     missing = [key for key in REQUIRED_KEYS if not optional(key)]
     if missing:
@@ -315,7 +320,7 @@ def load_settings() -> Settings:
             CONFLUENCE_TOKEN_ENV,
         )
 
-    sites = parse_sites(os.environ["ATLASSIAN_SITE_URL"])
+    sites = parse_sites(env["ATLASSIAN_SITE_URL"])
     cloud_id = optional("ATLASSIAN_CLOUD_ID")
     if cloud_id and len(sites) > 1:
         raise ConfigError(
@@ -324,8 +329,14 @@ def load_settings() -> Settings:
             "each site is detected automatically."
         )
 
+    tempo_error: str | None = None
+    try:
+        tempo = parse_tempo(env, sites)
+    except ConfigError as exc:
+        tempo, tempo_error = None, str(exc)
+
     return Settings(
-        email=os.environ["ATLASSIAN_EMAIL"].strip(),
+        email=env["ATLASSIAN_EMAIL"].strip(),
         sites=sites,
         cloud_id=cloud_id,
         env_file_found=env_file_found,
@@ -334,7 +345,8 @@ def load_settings() -> Settings:
         confluence_api_token=tokens[CONFLUENCE_TOKEN_ENV],
         jira_write_api_token=optional(JIRA_WRITE_TOKEN_ENV),
         jira_write_projects=_parse_projects(optional("JIRA_WRITE_PROJECTS") or ""),
-        tempo=parse_tempo(os.environ, sites),
+        tempo=tempo,
+        tempo_error=tempo_error,
     )
 
 

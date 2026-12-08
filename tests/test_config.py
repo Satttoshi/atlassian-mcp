@@ -24,6 +24,7 @@ ENV_KEYS = (
     *config.TOKEN_KEYS,
     config.JIRA_WRITE_TOKEN_ENV,
     "JIRA_WRITE_PROJECTS",
+    *config.TEMPO_KEYS,
 )
 
 
@@ -163,3 +164,45 @@ def test_write_token_alone_does_not_satisfy_reads(env: pytest.MonkeyPatch) -> No
     env.setenv("JIRA_WRITE_API_TOKEN", "w")
     with pytest.raises(ConfigError, match="No API token"):
         load_settings()
+
+
+def test_broken_tempo_setup_only_disables_tempo(env: pytest.MonkeyPatch) -> None:
+    env.setenv("ATLASSIAN_API_TOKEN", "t")
+    env.setenv("TEMPO_WORKLOG_ENABLED", "1")
+    env.setenv("TEMPO_API_TOKEN", "tempo")
+    env.setenv("TEMPO_WORKLOG_PROJECTS", "AC")
+    env.setenv("TEMPO_JIRA_SITE", "https://nowhere.atlassian.net")
+    settings = load_settings()
+    assert settings.sites == (ACME,)
+    assert settings.tempo is None
+    assert settings.tempo_error is not None
+    assert "not one of the sites" in settings.tempo_error
+
+
+def test_valid_tempo_setup_has_no_error(env: pytest.MonkeyPatch) -> None:
+    env.setenv("ATLASSIAN_API_TOKEN", "t")
+    env.setenv("TEMPO_WORKLOG_ENABLED", "1")
+    env.setenv("TEMPO_API_TOKEN", "tempo")
+    env.setenv("TEMPO_WORKLOG_PROJECTS", "AC")
+    settings = load_settings()
+    assert settings.tempo is not None
+    assert settings.tempo.site == ACME
+    assert settings.tempo_error is None
+
+
+def test_env_file_edits_apply_on_the_next_load(env: pytest.MonkeyPatch) -> None:
+    env.delenv("ATLASSIAN_SITE_URL")
+    env_file = config.ENV_FILE
+    env_file.write_text(f"ATLASSIAN_API_TOKEN=t\nATLASSIAN_SITE_URL={ACME.url}\n")
+    assert load_settings().sites == (ACME,)
+    env_file.write_text(
+        f"ATLASSIAN_API_TOKEN=t\nATLASSIAN_SITE_URL={ACME.url},{OTHER.url}\n"
+    )
+    assert load_settings().sites == (ACME, OTHER)
+
+
+def test_real_environment_wins_over_env_file(env: pytest.MonkeyPatch) -> None:
+    config.ENV_FILE.write_text(
+        f"ATLASSIAN_API_TOKEN=t\nATLASSIAN_SITE_URL={OTHER.url}\n"
+    )
+    assert load_settings().sites == (ACME,)

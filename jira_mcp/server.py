@@ -849,6 +849,10 @@ async def whoami() -> str:
 
 
 async def _tempo_report(settings: Settings) -> str:
+    if settings.tempo_error:
+        return (
+            f"## Tempo\n\nCONFIG ERROR, worklog tools disabled: {settings.tempo_error}"
+        )
     if settings.tempo is None:
         return "## Tempo\n\nNot enabled (TEMPO_WORKLOG_ENABLED is not 1)."
     tempo = worklogs.TempoClient(settings.tempo)
@@ -983,10 +987,13 @@ def _register_writes() -> None:
 
 def _register_worklogs() -> None:
     try:
-        tempo = load_settings().tempo
+        settings = load_settings()
     except ConfigError as exc:
         logger.warning("Tempo worklog tools not registered: %s", exc)
         return
+    if settings.tempo_error:
+        logger.warning("Tempo worklog tools not registered: %s", settings.tempo_error)
+    tempo = settings.tempo
     if tempo is None:
         return
     worklogs.register(mcp, worklogs.TempoClient(tempo), lambda: _get_client(tempo.site))
